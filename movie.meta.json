@@ -1,0 +1,22 @@
+{
+  "info": {
+    "name": "movie.bin",
+    "length": 3000000,
+    "piece_length": 262144,
+    "pieces": [
+      "2e000fa7e85759c7f4c254d4d9c33ef481e459a7",
+      "2e000fa7e85759c7f4c254d4d9c33ef481e459a7",
+      "2e000fa7e85759c7f4c254d4d9c33ef481e459a7",
+      "2e000fa7e85759c7f4c254d4d9c33ef481e459a7",
+      "2e000fa7e85759c7f4c254d4d9c33ef481e459a7",
+      "2e000fa7e85759c7f4c254d4d9c33ef481e459a7",
+      "2e000fa7e85759c7f4c254d4d9c33ef481e459a7",
+      "2e000fa7e85759c7f4c254d4d9c33ef481e459a7",
+      "2e000fa7e85759c7f4c254d4d9c33ef481e459a7",
+      "2e000fa7e85759c7f4c254d4d9c33ef481e459a7",
+      "2e000fa7e85759c7f4c254d4d9c33ef481e459a7",
+      "0ffe170b1ccdb30372324cfeb0863a758fc9c94b"
+    ]
+  },
+  "info_hash": "6177f1cf316af40f9906c24ffa00fec796e44409"
+}
