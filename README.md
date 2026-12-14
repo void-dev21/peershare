@@ -14,7 +14,7 @@ Threads: one accept thread, one reader thread per connection, plus announce, sch
 
 ## Requirements
 
-Python 3.8 or newer. No third-party packages. See `requirements.txt`.
+Python 3.8 or newer. The tracker and peer use only the standard library. The optional lab web UI needs the packages in `requirements.txt`.
 
 ## Local swarm
 
@@ -151,6 +151,7 @@ peershare/
   relay.py        TCP relay and client
   config.py       NatConfig and host:port parsing
   localswarm.py   one-process seeder + leechers (classic path, used by tests and bench.py)
+  web/            FastAPI lab UI (optional)
   __main__.py     CLI
 tests/test_peershare.py    metadata, framing, tracker, storage, swarm, resume
 tests/test_nat.py          STUN, hints, punching, tracker endpoints, relay, fallback download
@@ -178,6 +179,28 @@ Sample benchmark (10 MB, 256 KB pieces, 1 run, localhost, classic swarm):
 
 Numbers vary by machine. Localhost results mostly show the protocol overhead, not real network speed.
 
+## Web UI
+
+The UI is a local control panel for this machine's peers. It does not replace the CLI. Install the extra packages, then open the page:
+
+```bash
+pip install -r requirements.txt
+python -m peershare web --host 127.0.0.1 --port 8080
+```
+
+Open http://127.0.0.1:8080/
+
+1. Start the local tracker (and the local relay first, if you want the tracker to advertise it). For a tracker or relay on another machine, type that `host:port` instead of starting one here.
+2. Leave **LAN only** checked for a same-machine or same-LAN demo. Uncheck it to run STUN and UDP hole punching. Check UPnP or NAT-PMP only when you want this machine to ask the router for a port mapping.
+3. **Share file** uploads a file and seeds it. The transfer card has a metadata link. Give that `.meta.json` to the downloader.
+4. **Download file** takes that metadata and a file name. The bytes are written under `peershare-ui-data/downloads/` on the computer running the UI. The card also has a link that sends the file to the browser.
+5. **Stop** ends that peer. Transfers stay on screen so the final status is still visible.
+6. **Run connection test** discovers local endpoints and, when NAT discovery is enabled, queries STUN and the router. It also checks whether the tracker answers and whether the relay port accepts TCP. Hole punching and direct TCP need a second peer, so the test says they were not attempted instead of marking them successful. A relay port that accepts TCP is **Inactive** until a transfer is actually spliced through it. **Active** means a piece session is using the relay.
+
+The page keeps a WebSocket open and refreshes progress, peers, NAT fields, and logs from the engine. UDP hole punching and direct TCP are separate rows. The engine does not assign Full Cone, Restricted, or Symmetric labels beyond the STUN hint already printed in the log.
+
+`python -m peershare tracker`, `relay`, and `peer` still work as before. Use those when each peer should be its own process. Run the web UI on each computer for a two-machine demo, with both pointed at the same tracker.
+
 ## Limitations
 
 - Requests are for whole pieces (no per-block requests), so a piece is the unit of retry.
@@ -190,3 +213,4 @@ Numbers vary by machine. Localhost results mostly show the protocol overhead, no
 - The relay is not the tracker. If you do not run one, or peers cannot connect to it, a failed direct attempt stays failed.
 - Tracker `TRY_CONNECT` is sent to the UDP address the tracker saw. A symmetric NAT may not deliver that packet. Those peers still learn about each other on their next announce.
 - The DHT extension from the original proposal is not implemented.
+- The lab web UI starts peers inside the FastAPI process. It is a demo console, not a production tracker. Files it seeds or downloads live under `peershare-ui-data/`. The connection test does not invent a second peer, so hole punching and direct TCP stay "Not attempted" until a real transfer is running.

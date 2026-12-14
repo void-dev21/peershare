@@ -38,6 +38,11 @@ def main(argv=None):
     relay.add_argument("--host", default="0.0.0.0")
     relay.add_argument("--port", type=int, default=7070)
 
+    web = sub.add_parser("web", help="run the lab web UI")
+    web.add_argument("--host", default="127.0.0.1")
+    web.add_argument("--port", type=int, default=8080)
+    web.add_argument("--data-dir", default="peershare-ui-data")
+
     peer = sub.add_parser("peer", help="seed a file, or download it if it is missing")
     peer.add_argument("--meta", required=True, help="metadata file made with `make`")
     peer.add_argument("--file", required=True,
@@ -94,6 +99,10 @@ def main(argv=None):
         except KeyboardInterrupt:
             server.stop()
         return 0
+
+    if args.cmd == "web":
+        from .web.server import main as web_main
+        return web_main(["--host", args.host, "--port", str(args.port), "--data-dir", args.data_dir])
 
     host, port = args.tracker.rsplit(":", 1)
     meta = Metadata.load(args.meta)

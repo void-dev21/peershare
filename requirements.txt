@@ -1,5 +1,8 @@
-# PeerShare has no third-party dependencies.
-# Python 3.8 or newer (standard library only) is enough.
+# The tracker, peer, and NAT code use only the Python 3.8+ standard library.
 #
-# STUN, NAT-PMP, UPnP IGD, UDP hole punching, and the TCP relay are implemented
-# in this repository. They are not guaranteed to traverse every NAT.
+# The lab web UI is optional and needs:
+fastapi
+uvicorn
+python-multipart
+httpx
+websockets

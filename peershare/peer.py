@@ -47,6 +47,7 @@ class Connection:
         self.pending = set()           # pieces requested from this peer, not yet received
         self.bytes_in_window = 0       # bytes received since the last rechoke round
         self.bad_pieces = 0
+        self.method = "unknown"       # how this TCP session was opened
         self.closed = False
         self._send_lock = threading.Lock()
 
@@ -101,6 +102,12 @@ class Peer:
         self._relay_client = None
         self._relay_lock = threading.Lock()
         self._connecting = set()
+        self.bytes_uploaded = 0
+        self.bytes_downloaded = 0
+        self.sha1_failures = 0
+        self.punch_results = {}    # peer_id -> True, False, or None while a punch is in flight
+        self.direct_results = {}   # peer_id -> "connected" or "failed"
+        self.tracker_observed = None
 
     # ------------------------------------------------------------ lifecycle
 
@@ -115,6 +122,8 @@ class Peer:
             log.info("resumed %d/%d verified pieces from disk", len(self.have), self.meta.num_pieces)
         if self.is_complete:
             self.complete.set()
+            log.info("SHA-1 verification successful: %s (%d pieces already on disk)",
+                     self.meta.name, self.meta.num_pieces)
 
         self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -241,6 +250,7 @@ class Peer:
             if info_hash != self.meta.info_hash:
                 return
             obs_ip, obs_port = observed
+            self.tracker_observed = (obs_ip, obs_port)
             log.info("tracker observed public UDP %s:%d", obs_ip, obs_port)
             stun_port = self._endpoint.stun_port if self._endpoint else 0
             if stun_port and obs_port and obs_port != stun_port:
@@ -282,7 +292,7 @@ class Peer:
 
     def _on_relay_link(self, sock, remote_id):
         log.info("relay activated (incoming) for %s", remote_id.hex())
-        self._spawn(self._run_connection, sock, ("relay", self._relay_client.addr[1]))
+        self._spawn(self._run_connection, sock, ("relay", self._relay_client.addr[1]), "relay")
 
     def _consider(self, record):
         if record.peer_id == self.peer_id:
@@ -339,10 +349,13 @@ class Peer:
                 log.info("direct TCP failed via %s %s:%d (%s)", kind, ip, port, exc)
                 continue
             log.info("direct TCP connected via %s %s:%d", kind, ip, port)
-            if self._run_connection(sock, (ip, port)):
+            if self._run_connection(sock, (ip, port), method=kind):
                 return True
             log.info("direct TCP via %s %s:%d closed before the piece session started", kind, ip, port)
         log.info("direct TCP exhausted for %s", record.peer_id.hex())
+        with self._lock:
+            if self.direct_results.get(record.peer_id) != "connected":
+                self.direct_results[record.peer_id] = "failed"
         return False
 
     def _punch_record(self, record):
@@ -351,8 +364,12 @@ class Peer:
             (record.observed_ip, record.observed_udp),
             (record.public_ip, record.mapped_udp),
         ]
-        # The result is only a UDP observation. Callers must not treat True as a TCP session.
-        self._puncher.attempt(record.peer_id, targets)
+        with self._lock:
+            self.punch_results[record.peer_id] = None
+        # True only means a UDP datagram came back. It does not open a TCP session.
+        ok = self._puncher.attempt(record.peer_id, targets)
+        with self._lock:
+            self.punch_results[record.peer_id] = bool(ok)
 
     def _relay_fallback(self, record):
         client = self._relay_client
@@ -371,7 +388,7 @@ class Peer:
             sock = client.dial(record.peer_id, timeout=5)
             if sock is not None:
                 log.info("relay activated for %s", record.peer_id.hex())
-                self._run_connection(sock, ("relay", client.addr[1]))
+                self._run_connection(sock, ("relay", client.addr[1]), method="relay")
                 return
             log.info("relay dial attempt %d/7 to %s failed", attempt, record.peer_id.hex())
             time.sleep(0.4)
@@ -384,16 +401,16 @@ class Peer:
                 return
             if any(c.addr == addr for c in self.conns.values()):
                 return
-        self._spawn(self._dial, addr)
+        self._spawn(self._dial, addr, 5, "observed-ip-local-port")
 
-    def _dial(self, addr, timeout=5):
+    def _dial(self, addr, timeout=5, method="unknown"):
         try:
             sock = socket.create_connection(addr, timeout=timeout)
         except OSError:
             return False
-        return self._run_connection(sock, addr)
+        return self._run_connection(sock, addr, method=method)
 
-    def _run_connection(self, sock, addr):
+    def _run_connection(self, sock, addr, method=None):
         """Speak the piece protocol on `sock`. Return True if a session was established."""
         conn = None
         established = False
@@ -408,10 +425,15 @@ class Peer:
                 raise P.ProtocolError("wrong swarm, or connected to ourselves")
 
             conn = Connection(sock, addr, remote_id)
+            if method is None:
+                method = "relay" if addr and addr[0] == "relay" else "unknown"
+            conn.method = method
             with self._lock:
                 if remote_id in self.conns or len(self.conns) >= self.max_connections:
                     return False
                 self.conns[remote_id] = conn
+                if conn.method != "relay":
+                    self.direct_results[remote_id] = "connected"
                 bitfield = P.msg_bitfield(self.have, self.meta.num_pieces)
             sock.settimeout(None)
             conn.send(bitfield)
@@ -473,7 +495,9 @@ class Peer:
             with self._lock:
                 allowed = not conn.am_choking and index in self.have
             if allowed:
-                conn.send(P.msg_piece(index, self.storage.read_piece(index)))
+                piece = self.storage.read_piece(index)
+                self.bytes_uploaded += len(piece)
+                conn.send(P.msg_piece(index, piece))
         elif msg_type == P.PIECE:
             index, data = P.decode_piece(payload, n)
             self._on_piece(conn, index, data)
@@ -492,12 +516,14 @@ class Peer:
 
         if not self.meta.verify_piece(index, data):
             conn.bad_pieces += 1
+            self.sha1_failures += 1
             log.warning("piece %d from %s failed its hash check", index, conn.addr)
             if conn.bad_pieces >= BAD_PIECES_BEFORE_BAN:
                 log.warning("dropping %s after %d bad pieces", conn.addr, conn.bad_pieces)
                 conn.close()
             return
 
+        self.bytes_downloaded += len(data)
         self.storage.write_piece(index, data)
         with self._lock:
             self.have.add(index)
@@ -508,6 +534,7 @@ class Peer:
         if done and not self.complete.is_set():
             self.complete.set()
             log.info("download complete: %s", self.meta.name)
+            log.info("SHA-1 verification successful: %s", self.meta.name)
 
     def _release(self, index, conn):
         """Forget that `index` is requested from `conn`. Caller holds _lock."""

@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PeerShare lab</title>
+  <link rel="stylesheet" href="/static/style.css?v=4">
+</head>
+<body>
+  <header class="topbar">
+    <h1>PeerShare</h1>
+    <p>Lab console · values come from the running engine</p>
+  </header>
+
+  <p id="error" class="error" hidden></p>
+
+  <section>
+    <h2>Tracker and relay</h2>
+    <div class="row">
+      <label>Tracker <input id="tracker" value="127.0.0.1:6969"></label>
+      <label>Relay <input id="relay" placeholder="optional host:port"></label>
+      <label>Listen <input id="listen" value="0.0.0.0"></label>
+    </div>
+    <div class="row">
+      <button type="button" id="start-tracker">Start local tracker</button>
+      <button type="button" class="btn-stop" id="stop-tracker">Stop tracker</button>
+      <button type="button" id="start-relay">Start local relay</button>
+      <button type="button" class="btn-stop" id="stop-relay">Stop relay</button>
+      <span id="services"></span>
+    </div>
+    <div class="checks">
+      <label><input type="checkbox" id="classic" checked> LAN only</label>
+      <label><input type="checkbox" id="stun" checked> STUN</label>
+      <label><input type="checkbox" id="upnp"> UPnP</label>
+      <label><input type="checkbox" id="natpmp"> NAT-PMP</label>
+      <label><input type="checkbox" id="punch" checked> UDP hole punching</label>
+    </div>
+    <label class="wide">STUN servers
+      <input id="stun-servers" value="stun.l.google.com:19302, stun.cloudflare.com:3478">
+    </label>
+    <p class="note">UPnP and NAT-PMP are off until you check them. They ask the router to open a port. Start the relay before the tracker if the tracker should advertise it. Another computer should use this machine's LAN IP as the tracker, not 127.0.0.1. LAN only skips STUN, router mapping, and hole punching.</p>
+  </section>
+
+  <section class="split">
+    <div>
+      <h2>Share file</h2>
+      <form id="share-form">
+        <input type="file" id="share-file" required>
+        <button type="submit">Start seeding</button>
+      </form>
+    </div>
+    <div>
+      <h2>Download file</h2>
+      <form id="download-form">
+        <label>Metadata <input type="file" id="meta-file" accept=".json,application/json" required></label>
+        <label>Save as <input id="destination" placeholder="copy.bin" required></label>
+        <button type="submit">Start downloading</button>
+      </form>
+      <p class="note">The file is written on this computer, under the UI data folder. Use the metadata link from the seeder when both peers are this process.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Transfers</h2>
+    <div id="transfers"><p class="muted">No transfers yet.</p></div>
+  </section>
+
+  <section>
+    <h2>Network and NAT</h2>
+    <button type="button" class="btn-test" id="run-test">Run connection test</button>
+    <div id="test-result"></div>
+    <div id="network"></div>
+  </section>
+
+  <section>
+    <h2>Connected peers</h2>
+    <table>
+      <thead>
+        <tr><th>Peer ID</th><th>IP address</th><th>Port</th><th>Connection method</th><th>Status</th></tr>
+      </thead>
+      <tbody id="peers"><tr><td colspan="5" class="muted">No peers connected.</td></tr></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Logs</h2>
+    <pre id="logs"></pre>
+  </section>
+
+  <script src="/static/app.js?v=3"></script>
+</body>
+</html>
