@@ -1,0 +1,5 @@
+# PeerShare has no third-party dependencies.
+# Python 3.8 or newer (standard library only) is enough.
+#
+# STUN, NAT-PMP, UPnP IGD, UDP hole punching, and the TCP relay are implemented
+# in this repository. They are not guaranteed to traverse every NAT.

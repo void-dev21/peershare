@@ -21,6 +21,9 @@ import time
 from collections import Counter
 
 from . import protocol as P
+from .hole_punch import HolePunch
+from .nat import discover, release
+from .relay import RelayClient
 from .storage import Storage
 
 log = logging.getLogger("peershare.peer")
@@ -68,7 +71,8 @@ class Connection:
 class Peer:
     def __init__(self, meta, path, tracker_addr=None, listen_host="0.0.0.0", listen_port=0,
                  max_connections=20, max_unchoked=4, max_pending=5,
-                 announce_interval=5.0, rechoke_interval=10.0, request_timeout=20.0):
+                 announce_interval=5.0, rechoke_interval=10.0, request_timeout=20.0,
+                 nat_config=None):
         self.meta = meta
         self.storage = Storage(path, meta)
         self.peer_id = PEER_ID_PREFIX + os.urandom(12)
@@ -90,6 +94,13 @@ class Peer:
         self._lock = threading.Lock()
         self._server = None
         self._running = False
+        self.nat_config = nat_config
+        self._endpoint = None
+        self._udp = None
+        self._puncher = None
+        self._relay_client = None
+        self._relay_lock = threading.Lock()
+        self._connecting = set()
 
     # ------------------------------------------------------------ lifecycle
 
@@ -131,6 +142,14 @@ class Peer:
             conns = list(self.conns.values())
         for conn in conns:
             conn.close()
+        if self._udp is not None:
+            try:
+                self._udp.close()
+            except OSError:
+                pass
+        if self._relay_client is not None:
+            self._relay_client.close()
+        release(self._endpoint)
         self.storage.close()
 
     def _spawn(self, fn, *args):
@@ -147,6 +166,9 @@ class Peer:
             self._spawn(self._run_connection, sock, addr)
 
     def _announce_loop(self):
+        if self.nat_config is not None:
+            self._nat_announce_loop()
+            return
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.settimeout(2)
         try:
@@ -165,6 +187,197 @@ class Peer:
         finally:
             sock.close()
 
+    def _nat_announce_loop(self):
+        """Discover endpoints, register them, and try direct TCP, punching, then relay."""
+        self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._udp.bind((self.listen_host, 0))
+        self._endpoint = discover(
+            self._udp, self.listen_host, self.listen_port, self.nat_config, self.tracker_addr,
+        )
+        if self.nat_config.relay_addr:
+            self._ensure_relay(self.nat_config.relay_addr)
+        self._puncher = HolePunch(
+            self._udp, self.peer_id, self.listen_port,
+            attempts=self.nat_config.punch_attempts,
+            interval=self.nat_config.punch_interval,
+        )
+        self._udp.settimeout(0.5)
+        self._spawn(self._udp_loop)
+        while self._running:
+            self._send_announce2()
+            time.sleep(self.announce_interval)
+
+    def _send_announce2(self):
+        ep = self._endpoint
+        packet = P.encode_announce2(
+            self.meta.info_hash, self.peer_id, ep.local_ip, ep.local_tcp,
+            ep.mapped_ip, ep.mapped_tcp, ep.stun_ip, ep.stun_port, ep.mapped_udp, ep.flags,
+        )
+        try:
+            self._udp.sendto(packet, self.tracker_addr)
+        except OSError as exc:
+            log.info("tracker announce failed: %s", exc)
+
+    def _udp_loop(self):
+        while self._running:
+            try:
+                data, addr = self._udp.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if self._puncher and self._puncher.handle(data, addr):
+                continue
+            try:
+                self._on_tracker_datagram(data)
+            except P.ProtocolError as exc:
+                log.info("ignored tracker packet: %s", exc)
+
+    def _on_tracker_datagram(self, data):
+        if not data:
+            return
+        if data[0] == P.PEER_LIST2:
+            info_hash, relay, observed, peers = P.decode_peer_list2(data)
+            if info_hash != self.meta.info_hash:
+                return
+            obs_ip, obs_port = observed
+            log.info("tracker observed public UDP %s:%d", obs_ip, obs_port)
+            stun_port = self._endpoint.stun_port if self._endpoint else 0
+            if stun_port and obs_port and obs_port != stun_port:
+                log.info(
+                    "tracker-observed UDP port %d differs from STUN port %d; "
+                    "NAT may be symmetric and hole punching may fail",
+                    obs_port, stun_port,
+                )
+            if relay[1] and relay[0] != "0.0.0.0":
+                self._ensure_relay(relay)
+            for record in peers:
+                self._consider(record)
+        elif data[0] == P.TRY_CONNECT:
+            info_hash, record = P.decode_try_connect(data)
+            if info_hash == self.meta.info_hash:
+                log.info("tracker asked us to attempt %s", record.peer_id.hex())
+                self._consider(record)
+
+    def _ensure_relay(self, addr):
+        with self._relay_lock:
+            if self._relay_client is not None:
+                return
+            host, port = addr
+            try:
+                ip = socket.gethostbyname(host)
+            except OSError as exc:
+                log.info("relay %s:%s is not usable: %s", host, port, exc)
+                return
+            if ip == "0.0.0.0":
+                log.info("relay %s:%s is not reachable by other peers; ignoring it", host, port)
+                return
+            client = RelayClient((ip, int(port)), self.meta.info_hash, self.peer_id,
+                                 self._on_relay_link)
+            self._relay_client = client
+        log.info("relay configured at %s:%d", client.addr[0], client.addr[1])
+        client.start()
+        if not client.registered.wait(2):
+            log.info("relay registration has not completed yet; dials will retry")
+
+    def _on_relay_link(self, sock, remote_id):
+        log.info("relay activated (incoming) for %s", remote_id.hex())
+        self._spawn(self._run_connection, sock, ("relay", self._relay_client.addr[1]))
+
+    def _consider(self, record):
+        if record.peer_id == self.peer_id:
+            return
+        with self._lock:
+            if record.peer_id in self.conns or record.peer_id in self._connecting:
+                return
+            if len(self.conns) >= self.max_connections:
+                return
+            self._connecting.add(record.peer_id)
+        self._spawn(self._connect_record, record)
+
+    def _connect_record(self, record):
+        """Try direct TCP. Hole punching runs beside that and never replaces it."""
+        try:
+            if self.nat_config.enable_hole_punch and self._puncher is not None:
+                self._spawn(self._punch_record, record)
+            if self._try_direct(record):
+                return
+            self._relay_fallback(record)
+        finally:
+            with self._lock:
+                self._connecting.discard(record.peer_id)
+
+    def _tcp_candidates(self, record):
+        ordered = []
+        seen = set()
+
+        def add(ip, port, kind):
+            if not ip or ip == "0.0.0.0" or not port:
+                return
+            if (ip, port) in seen:
+                return
+            seen.add((ip, port))
+            ordered.append((ip, port, kind))
+
+        if record.flags & P.FLAG_TCP_MAPPED:
+            add(record.public_ip, record.public_tcp, "mapped-tcp")
+        add(record.local_ip, record.local_tcp, "local")
+        add(record.observed_ip, record.local_tcp, "observed-ip-local-port")
+        return ordered
+
+    def _try_direct(self, record):
+        timeout = self.nat_config.tcp_timeout if self.nat_config else 5
+        for ip, port, kind in self._tcp_candidates(record):
+            with self._lock:
+                if record.peer_id in self.conns:
+                    log.info("direct TCP not needed; already connected to %s", record.peer_id.hex())
+                    return True
+            log.info("direct TCP attempt via %s %s:%d", kind, ip, port)
+            try:
+                sock = socket.create_connection((ip, port), timeout=timeout)
+            except OSError as exc:
+                log.info("direct TCP failed via %s %s:%d (%s)", kind, ip, port, exc)
+                continue
+            log.info("direct TCP connected via %s %s:%d", kind, ip, port)
+            if self._run_connection(sock, (ip, port)):
+                return True
+            log.info("direct TCP via %s %s:%d closed before the piece session started", kind, ip, port)
+        log.info("direct TCP exhausted for %s", record.peer_id.hex())
+        return False
+
+    def _punch_record(self, record):
+        targets = [
+            (record.stun_ip, record.stun_udp),
+            (record.observed_ip, record.observed_udp),
+            (record.public_ip, record.mapped_udp),
+        ]
+        # The result is only a UDP observation. Callers must not treat True as a TCP session.
+        self._puncher.attempt(record.peer_id, targets)
+
+    def _relay_fallback(self, record):
+        client = self._relay_client
+        if client is None:
+            log.info("no relay configured; giving up on %s after direct TCP failed", record.peer_id.hex())
+            return
+        if self.peer_id > record.peer_id:
+            log.info("waiting for %s to open the relay (lower peer id initiates)", record.peer_id.hex())
+            return
+        log.info("direct TCP failed; activating relay toward %s", record.peer_id.hex())
+        for attempt in range(1, 8):
+            with self._lock:
+                if record.peer_id in self.conns:
+                    log.info("relay not needed; %s connected directly while we waited", record.peer_id.hex())
+                    return
+            sock = client.dial(record.peer_id, timeout=5)
+            if sock is not None:
+                log.info("relay activated for %s", record.peer_id.hex())
+                self._run_connection(sock, ("relay", client.addr[1]))
+                return
+            log.info("relay dial attempt %d/7 to %s failed", attempt, record.peer_id.hex())
+            time.sleep(0.4)
+        log.info("relay failed for %s; download from this peer will not proceed on this path",
+                 record.peer_id.hex())
+
     def _maybe_connect(self, addr):
         with self._lock:
             if len(self.conns) >= self.max_connections:
@@ -173,15 +386,17 @@ class Peer:
                 return
         self._spawn(self._dial, addr)
 
-    def _dial(self, addr):
+    def _dial(self, addr, timeout=5):
         try:
-            sock = socket.create_connection(addr, timeout=5)
+            sock = socket.create_connection(addr, timeout=timeout)
         except OSError:
-            return
-        self._run_connection(sock, addr)
+            return False
+        return self._run_connection(sock, addr)
 
     def _run_connection(self, sock, addr):
+        """Speak the piece protocol on `sock`. Return True if a session was established."""
         conn = None
+        established = False
         try:
             sock.settimeout(10)
             sock.sendall(P.encode_handshake(self.meta.info_hash, self.peer_id))
@@ -195,12 +410,13 @@ class Peer:
             conn = Connection(sock, addr, remote_id)
             with self._lock:
                 if remote_id in self.conns or len(self.conns) >= self.max_connections:
-                    return
+                    return False
                 self.conns[remote_id] = conn
                 bitfield = P.msg_bitfield(self.have, self.meta.num_pieces)
             sock.settimeout(None)
             conn.send(bitfield)
             log.info("connected to %s:%d", *addr)
+            established = True
             self._read_loop(conn)
         except (OSError, P.ProtocolError) as exc:
             log.debug("connection %s ended: %s", addr, exc)
@@ -209,6 +425,7 @@ class Peer:
                 self._drop(conn)
             else:
                 sock.close()
+        return established
 
     def _read_loop(self, conn):
         while self._running and not conn.closed:
